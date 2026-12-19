@@ -1,4 +1,10 @@
 cookies.json
 enc_map.json
 __pycache__/
+*.py[cod]
 *.log
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+账号信息.md

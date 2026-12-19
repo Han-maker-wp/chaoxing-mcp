@@ -124,9 +124,11 @@ XT_PASSWORD = "用户密码"
 作业列表接口需要每门课一对 `stuenc/enc` 参数（稳定值，配一次永久有效）：
 
 1. 引导用户：浏览器登录学习通 → 进课程 → 作业标签
-2. 从作业列表页 URL 中找到 `stuenc=...` 和 `enc=...` 两个参数
-3. 调用 `xt_seed_enc(course_id, stuenc, work_enc)` 录入
-4. 用 `xt_homework(course="课程名")` 验证能返回作业列表
+2. 复制作业列表页的**完整 URL**（形如 `.../mooc2/work/list?courseId=...&stuenc=...&enc=...`）
+3. 直接调用 `xt_seed_enc(url="完整URL")` 自动提取并录入（也可手动传 `course_id`, `stuenc`, `work_enc`）
+4. 用 `xt_homework(course="课程名")` 验证能返回作业列表；如需查看某份作业题目，用返回的 `detail_url` 调用 `xt_homework_detail(url=...)`
+
+> **与 CLI 共享数据**：若用户已安装 `cli-xuexitong`，可在 MCP 配置的 `env` 中加 `"XT_DATA_DIR": "<用户目录>/.xuexitong-cli/profiles/default"`，免重复登录与重复配置 enc。
 
 ## 安全须知（务必遵守）
 
