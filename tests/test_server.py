@@ -649,3 +649,126 @@ def test_parse_remaining_short_units_and_tool_arg_validation(monkeypatch):
     txt = server.tool_courses({})[0]["text"]
     assert "(0 with cached enc)" in txt
     assert "[enc]" not in txt
+
+
+# ------------------------------------------------------------------ round-3 hardening regressions
+def test_urls_preserve_html5_entity_like_query_params():
+    raw = "https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&times=2&para=3&reg=4&not=5&copy=6"
+    assert server.normalize_url(raw) == raw
+    assert server.validate_chaoxing_url(raw) == raw
+
+    # parse_enc_url must support both HTML-copied &amp; and raw &times=/&reg=/&para= without corruption
+    enc_raw = (
+        "https://mooc1.chaoxing.com/mooc2/work/list?"
+        "courseId=100&times=2&para=3&reg=4&not=5&copy=6&stuenc=s111&enc=w222"
+    )
+    assert server.parse_enc_url(enc_raw) == ("100", "s111", "w222")
+    enc_amp = (
+        "https://mooc1.chaoxing.com/mooc2/work/list?"
+        "courseId=100&amp;times=2&amp;stuenc=s111&amp;enc=w222"
+    )
+    assert server.parse_enc_url(enc_amp) == ("100", "s111", "w222")
+
+    # parse_work_list unescapes &amp; at HTML attribute boundary while keeping unescaped &times= intact
+    html = """
+    <ul>
+      <li aria-label="作业A;未交" data="https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&amp;workId=11&amp;times=2&amp;reg=4"></li>
+      <li aria-label="作业B;未交" data="https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&workId=12&times=2&para=3&reg=4&not=5&copy=6"></li>
+    </ul>
+    """
+    items = server.parse_work_list(html)
+    assert len(items) == 2
+    assert items[0]["detail_url"] == "https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&workId=11&times=2&reg=4"
+    assert items[1]["detail_url"] == "https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&workId=12&times=2&para=3&reg=4&not=5&copy=6"
+
+    # img src query params must also not be corrupted
+    detail = server.parse_work_detail(
+        '<div class="questionLi" data="1"><h3 class="mark_name">1. '
+        '<img src="https://p.ananas.chaoxing.com/img?a=1&times=2&amp;b=3"></h3></div>'
+    )
+    assert "https://p.ananas.chaoxing.com/img?a=1&times=2&b=3" in detail["questions"][0]["stem"]
+
+
+def test_load_account_compact_markdown_pipe_and_empty_cell(tmp_path, monkeypatch):
+    acc = tmp_path / "compact.md"
+    acc.write_text("|账号（手机号）|13900005678|\n|密码|secret123|\n", encoding="utf-8")
+    monkeypatch.setenv("XT_ACCOUNT_FILE", str(acc))
+    assert server.load_account() == ("13900005678", "secret123")
+
+    fullwidth = tmp_path / "fw.md"
+    fullwidth.write_text("｜手机号｜13900005678｜\n｜密码｜fwPass!｜\n", encoding="utf-8")
+    monkeypatch.setenv("XT_ACCOUNT_FILE", str(fullwidth))
+    assert server.load_account() == ("13900005678", "fwPass!")
+
+    empty_pwd = tmp_path / "empty.md"
+    empty_pwd.write_text("| 账号（手机号） | 13900005678 |\n| 密码 | |\n", encoding="utf-8")
+    monkeypatch.setenv("XT_ACCOUNT_FILE", str(empty_pwd))
+    with pytest.raises(RuntimeError, match="no account"):
+        server.load_account()
+
+
+def test_parse_work_detail_multi_blank_textareas():
+    html = """
+    <div class="mark_table"><form>
+      <div class="questionLi" data="701" aria-label="题目 1. ">
+        <h3 class="mark_name">1. <span class="colorShallow">(填空题)</span><p>三空题</p></h3>
+        <div class="stem_answer">
+          <textarea id="a1">第一空</textarea>
+          <textarea id="a2">第二空</textarea>
+          <textarea id="a3">第三空</textarea>
+        </div>
+      </div>
+      <div class="questionLi" data="702" aria-label="题目 2. ">
+        <h3 class="mark_name">2. <span class="colorShallow">(填空题)</span><p>首空未答含JS噪声</p></h3>
+        <div class="stem_answer">
+          <textarea id="b1">var wordNum = "";</textarea>
+          <textarea id="b2">0</textarea>
+          <textarea id="b3">0</textarea>
+        </div>
+      </div>
+      <div class="questionLi" data="703" aria-label="题目 3. ">
+        <h3 class="mark_name">3. <span class="colorShallow">(填空题)</span><p>单空保持原样</p></h3>
+        <div class="stem_answer">
+          <textarea id="c1">唯一答案</textarea>
+        </div>
+      </div>
+    </form></div>
+    """
+    qs = server.parse_work_detail(html)["questions"]
+    assert len(qs) == 3
+    assert qs[0]["answer"] == "第一空 | 第二空 | 第三空"
+    assert qs[1]["answer"] == "0 | 0"
+    assert qs[2]["answer"] == "唯一答案"
+
+
+def test_homework_all_does_not_count_failed_courses_as_scanned(monkeypatch):
+    server.tool_seed_enc({"course_id": "100001", "stuenc": "s1", "work_enc": "w1"})
+    server.tool_seed_enc({"course_id": "100002", "stuenc": "s2", "work_enc": "w2"})
+
+    def fake_request(method, url, **kw):
+        if url == server.COURSE_LIST_API:
+            return SimpleNamespace(status_code=200, text=COURSE_HTML, url=url)
+        if url == server.WORK_LIST_API:
+            cid = kw["params"]["courseId"]
+            if cid == "100001":
+                return SimpleNamespace(status_code=500, text="err", url=url)
+            raise RuntimeError("connection reset")
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(server, "_request_authed", fake_request)
+    res = server.tool_homework_all({})[0]["text"]
+    assert "已扫描 0/2 门课" in res
+    assert "没有任何课程配置 enc" not in res
+    assert "扫描失败:" in res
+    assert "HTTP 500" in res
+    assert "connection reset" in res
+
+
+def test_handle_unknown_method_with_and_without_id():
+    resp = server.handle({"jsonrpc": "2.0", "id": 99, "method": "nonexistent/method"})
+    assert resp == {
+        "jsonrpc": "2.0",
+        "id": 99,
+        "error": {"code": -32601, "message": "method not found: nonexistent/method"},
+    }
+    assert server.handle({"jsonrpc": "2.0", "method": "nonexistent/method"}) is None
