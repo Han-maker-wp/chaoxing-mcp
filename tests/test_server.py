@@ -120,7 +120,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("XT_PASSWORD", raising=False)
     monkeypatch.delenv("XT_ACCOUNT_FILE", raising=False)
     monkeypatch.setattr(server, "_session", None)
-    monkeypatch.setattr(server, "_session_verified_at", 0.0)
+    monkeypatch.setattr(server, "_session_verified_at", None)
     return tmp_path
 
 
@@ -440,3 +440,212 @@ def test_stdio_main_roundtrip(monkeypatch):
     lines = [json.loads(line) for line in out.getvalue().strip().splitlines()]
     assert lines[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert lines[1]["error"]["code"] == -32700
+
+
+# ------------------------------------------------------------------ round-2 hardening regressions
+def test_redirect_ssrf_blocked_before_following_hop(monkeypatch):
+    visited = []
+    s = server.new_session()
+
+    def fake_robust(sess, method, url, **kw):
+        assert kw.get("allow_redirects") is False
+        visited.append(url)
+        return SimpleNamespace(
+            status_code=302,
+            url=url,
+            headers={"Location": "http://127.0.0.1:8080/internal"},
+            text="",
+        )
+
+    monkeypatch.setattr(server, "robust", fake_robust)
+    with pytest.raises(ValueError, match="non-chaoxing"):
+        server._request_chaoxing(s, "get", "https://mooc1.chaoxing.com/redirect")
+    assert visited == ["https://mooc1.chaoxing.com/redirect"]
+
+
+def test_redirect_follows_valid_chaoxing_hops_and_downgrades_post(monkeypatch):
+    seen = []
+    s = server.new_session()
+
+    def fake_robust(sess, method, url, **kw):
+        seen.append((method, url, "data" in kw))
+        if len(seen) == 1:
+            return SimpleNamespace(
+                status_code=302,
+                url=url,
+                headers={"Location": "/mooc2/work/list?ok=1"},
+                text="",
+            )
+        return SimpleNamespace(status_code=200, url=url, headers={}, text="done")
+
+    monkeypatch.setattr(server, "robust", fake_robust)
+    resp = server._request_chaoxing(s, "post", "https://mooc1.chaoxing.com/start", data={"a": "1"})
+    assert resp.text == "done"
+    assert seen == [
+        ("post", "https://mooc1.chaoxing.com/start", True),
+        ("get", "https://mooc1.chaoxing.com/mooc2/work/list?ok=1", False),
+    ]
+
+
+def test_passport_url_check_ignores_query_string_and_fails_if_retry_still_redirects(monkeypatch):
+    assert server.is_passport_url("https://passport2.chaoxing.com/login") is True
+    assert (
+        server.is_passport_url(
+            "https://mooc1.chaoxing.com/mooc2/work/list?refer=https://passport2.chaoxing.com/login"
+        )
+        is False
+    )
+
+    s = server.new_session()
+    s.cookies.set("UID", "1", domain=".chaoxing.com")
+    monkeypatch.setattr(server, "_session", s)
+    monkeypatch.setattr(server, "_session_verified_at", server.time.monotonic())
+    monkeypatch.setattr(server, "_do_login", lambda sess: ("****1234", 1))
+    monkeypatch.setattr(
+        server,
+        "robust",
+        lambda sess, m, u, **kw: SimpleNamespace(
+            status_code=200, url="https://passport2.chaoxing.com/login", headers={}, text=""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="still redirected to passport2"):
+        server._request_authed("get", "https://mooc1.chaoxing.com/test")
+
+
+def test_ensure_session_does_not_skip_verify_on_low_monotonic_clock(monkeypatch):
+    s = server.new_session()
+    s.cookies.set("UID", "1", domain=".chaoxing.com")
+    monkeypatch.setattr(server, "_session", s)
+    monkeypatch.setattr(server, "_session_verified_at", None)
+    monkeypatch.setattr(server.time, "monotonic", lambda: 45.0)
+    probed = {"n": 0}
+
+    def fake_logged_in(sess):
+        probed["n"] += 1
+        return True
+
+    monkeypatch.setattr(server, "logged_in", fake_logged_in)
+    server.ensure_session()
+    assert probed["n"] == 1
+
+
+def test_mcp_protocol_strict_notifications_arguments_and_latest_version():
+    # JSON-RPC 2.0: any request without 'id' is a notification -> no response
+    assert server.handle({"jsonrpc": "2.0", "method": "ping"}) is None
+    assert server.handle({"jsonrpc": "2.0", "method": "tools/list"}) is None
+
+    # Falsy non-dict arguments must return -32602, not coerce to {}
+    for bad_args in ([], "", 0, False):
+        resp = server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {"name": "xt_courses", "arguments": bad_args},
+            }
+        )
+        assert resp["error"]["code"] == -32602
+
+    # Unknown future version negotiates to latest supported version
+    init_latest = server.handle(
+        {"jsonrpc": "2.0", "id": 21, "method": "initialize", "params": {"protocolVersion": "2099-01-01"}}
+    )
+    assert init_latest["result"]["protocolVersion"] == server.SUPPORTED_PROTOCOL_VERSIONS[0]
+    init_0618 = server.handle(
+        {"jsonrpc": "2.0", "id": 22, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+    )
+    assert init_0618["result"]["protocolVersion"] == "2025-06-18"
+
+
+def test_parse_work_detail_edge_cases_nested_preview_judge_img_and_cy_ul():
+    # Nested questionLi + singleQuesId, singleQuesId+Zy_TItle, numeric stems, nested clearfix/eidtDiv,
+    # preview without mark_table, 判断题 对/错, formula <img>, legacy ul.Cy_ul
+    html = """
+    <div class="mark_book">
+      <div class="questionLi" data="10">
+        <h3 class="mark_name">2024年公式 <img src="//p.ananas.chaoxing.com/eq1.png" alt="E=mc2"></h3>
+        <div class="singleQuesId">
+          <div class="stem_answer clearfix">
+            <div class="clearfix"><span class="num_option check_answ">对</span><div class="answer_p"><p>主干</p><div class="clearfix">补充尾巴</div></div></div>
+            <div class="clearfix"><span class="num_option">错</span><div class="answer_p"><img src="https://p.ananas.chaoxing.com/no.png"></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="singleQuesId" data="11">
+        <span class="newZy_TItle"><span>【单选题】</span></span>
+        <div class="Zy_TItle clearfix"><p>1.5倍速播放是否计入进度？</p></div>
+        <ul class="Cy_ul">
+          <li class="cur">A. 是的</li>
+          <li>B. 不是</li>
+        </ul>
+      </div>
+      <div class="questionLi" data="12">
+        <h3 class="mark_name">3. 简答</h3>
+        <div class="eidtDiv"><div>第一段</div><div>第二段</div></div>
+      </div>
+    </div>
+    """
+    qs = server.parse_work_detail(html)["questions"]
+    assert len(qs) == 3
+    assert qs[0]["stem"].startswith("2024年公式")
+    assert "https://p.ananas.chaoxing.com/eq1.png" in qs[0]["stem"]
+    assert qs[0]["answer"] == "对"
+    assert len(qs[0]["options"]) == 2
+    assert "补充尾巴" in qs[0]["options"][0]["text"]
+    assert "https://p.ananas.chaoxing.com/no.png" in qs[0]["options"][1]["text"]
+
+    assert qs[1]["type"] == "单选题"
+    assert qs[1]["stem"] == "1.5倍速播放是否计入进度？"
+    assert qs[1]["answer"] == "A"
+    assert [(o["choice"], o["text"], o["selected"]) for o in qs[1]["options"]] == [
+        ("A", "是的", True),
+        ("B", "不是", False),
+    ]
+
+    assert qs[2]["answer"] == "第一段\n第二段" or ("第一段" in qs[2]["answer"] and "第二段" in qs[2]["answer"])
+
+
+def test_parse_remaining_short_units_and_tool_arg_validation(monkeypatch):
+    assert server.parse_remaining_minutes("剩余5小时30分") == 330
+    assert server.parse_remaining_minutes("剩余45分") == 45
+    assert server.parse_remaining_minutes("剩余1天2时3分") == 1440 + 120 + 3
+
+    monkeypatch.setattr(
+        server,
+        "_request_authed",
+        lambda m, u, **kw: SimpleNamespace(status_code=200, text=WORK_DETAIL_HTML, url=u),
+    )
+    # raw="false" must NOT coerce via bool("false") == True
+    structured = server.tool_homework_detail(
+        {"url": "https://mooc1.chaoxing.com/mooc2/work/task?workId=1", "raw": "false"}
+    )[0]["text"]
+    assert "→ 已作答: B" in structured
+
+    # max_chars must also bound structured output
+    bounded = server.tool_homework_detail(
+        {"url": "https://mooc1.chaoxing.com/mooc2/work/task?workId=1", "max_chars": 40}
+    )[0]["text"]
+    assert len(bounded) <= 40
+
+    # max_chars <= 0 or bool rejected; empty course rejected before network
+    with pytest.raises(ValueError, match="positive integer"):
+        server.tool_page_text({"url": "https://mooc1.chaoxing.com/x", "max_chars": 0})
+    with pytest.raises(ValueError, match="positive integer"):
+        server.tool_page_text({"url": "https://mooc1.chaoxing.com/x", "max_chars": True})
+    with pytest.raises(ValueError, match="course is required"):
+        server.tool_homework({"course": ""})
+
+    # Validate control chars & empty @ credentials rejected
+    with pytest.raises(ValueError):
+        server.validate_chaoxing_url("https://mooc1.chaoxing.com/a\r\nb")
+    with pytest.raises(ValueError):
+        server.validate_chaoxing_url("https://@mooc1.chaoxing.com/a")
+
+    # Incomplete enc must not be counted as [enc] in xt_courses
+    (Path(os.environ["XT_DATA_DIR"]) / "enc_map.json").write_text(
+        json.dumps({"100001": {"stuenc": "", "work_enc": "w"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(server, "list_courses", lambda: server.parse_courses(COURSE_HTML))
+    txt = server.tool_courses({})[0]["text"]
+    assert "(0 with cached enc)" in txt
+    assert "[enc]" not in txt

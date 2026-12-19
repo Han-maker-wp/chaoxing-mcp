@@ -38,7 +38,7 @@ import re
 import sys
 import tempfile
 import time
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from Crypto.Cipher import AES
@@ -46,7 +46,7 @@ from Crypto.Util.Padding import pad
 
 SERVER_NAME = "chaoxing-mcp"
 SERVER_VERSION = "1.1.0"
-SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26")
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 COOKIE_FILE = os.path.join(HERE, "cookies.json")
@@ -80,11 +80,12 @@ _NAME_SPAN = re.compile(r'class="[^"]*course-name[^"]*"[^>]*>([^<]{1,160})<', re
 _NAME_ANCHOR = re.compile(r'<h3[^>]*>.*?<a[^>]*>\s*([^<]{1,160})\s*</a>', re.I | re.S)
 _TEACHER = re.compile(r'<p\s+class="line2"\s+title="([^"]{1,60})"', re.I)
 
-_LI_TASK = re.compile(r'<li[^>]*(?:data|aria-label)\s*=\s*"[^"]*work/task[^"]*"[^>]*>', re.I)
-_DATA_ATTR = re.compile(r'data\s*=\s*"([^"]*work/task[^"]*)"', re.I)
+_WORK_PATH_RE = r"work/(?:task|dowork|view|doHomeWorkNew|selectWorkQuestion\w*)"
+_LI_TASK = re.compile(rf'<li[^>]*(?:data|aria-label)\s*=\s*"[^"]*{_WORK_PATH_RE}[^"]*"[^>]*>', re.I)
+_DATA_ATTR = re.compile(rf'data\s*=\s*"([^"]*{_WORK_PATH_RE}[^"]*)"', re.I)
 _ARIA = re.compile(r'aria-label\s*=\s*"([^"]*)"')
 _REMAIN = re.compile(
-    r"(剩余\s*\d+\s*(?:天|小时|分钟)(?:\s*\d+\s*(?:小时|分钟))?(?:\s*\d+\s*分钟)?|已过期|已结束)"
+    r"(剩余\s*\d+\s*(?:天|小时|时|分钟|分)(?:\s*\d+\s*(?:小时|时|分钟|分))?(?:\s*\d+\s*(?:分钟|分))?|已过期|已结束)"
 )
 _DEADLINE = re.compile(r"(?:截止时间|截止日期)\s*[:：]?\s*(\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)")
 _DATE = re.compile(r"(\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)")
@@ -106,27 +107,35 @@ _META_ROW = re.compile(r"<span[^>]*>([^<]{1,40})</span>", re.I)
 _META_TIME = re.compile(r"作答开始时间\s*[:：]?\s*<em>([^<]+)</em>", re.I)
 _GROUP = re.compile(r"([一二三四五六七八九十]+\.\s*[^<（(]{1,24}[（(]\s*共\s*\d+\s*题[^）)]*[）)])")
 _Q_OPEN = re.compile(
-    r'<div[^>]*class="[^"]*(?:questionLi|singleQuesId)[^"]*"[^>]*>',
+    r'<(div)[^>]*class="[^"]*(?:questionLi|singleQuesId)[^"]*"[^>]*>',
     re.I,
 )
 _Q_DATA = re.compile(r'\bdata="(\d+)"', re.I)
 _Q_ARIA = re.compile(r'aria-label="题目\s*([^"]*)"', re.I)
 _Q_TYPENAME = re.compile(r'\btypeName="([^"]{1,20})"', re.I)
 _H3 = re.compile(r'<h3[^>]*class="[^"]*mark_name[^"]*"[^>]*>(.*?)</h3>', re.S | re.I)
-_NEW_ZY_TITLE = re.compile(r'class="[^"]*newZy_TItle[^"]*"[^>]*>(.*?)</', re.S | re.I)
+_STEM_FALLBACK_OPEN = re.compile(
+    r'<(div|h3|h4|p|span)[^>]*class="(?:[^"]*\s)?(?:Zy_TItle|Cy_TItle|qtContent|mark_name)(?:\s[^"]*)?"[^>]*>',
+    re.I,
+)
+_NEW_ZY_OPEN = re.compile(r'<([a-z0-9]+)[^>]*class="[^"]*newZy_TItle[^"]*"[^>]*>', re.I)
 _Q_TYPE = re.compile(
     r'<span[^>]*class="[^"]*colorShallow[^"]*"[^>]*>\s*[（(]([^）)]{1,20})[）)]\s*</span>',
     re.I,
 )
 _TEXTAREA = re.compile(r"<textarea[^>]*>(.*?)</textarea>", re.S | re.I)
-_ANSWER_DIV = re.compile(r'<div[^>]*class="[^"]*eidtDiv[^"]*"[^>]*>(.*?)</div>', re.S | re.I)
-_OPT_OPEN = re.compile(r'<div[^>]*class="[^"]*clearfix[^"]*"[^>]*>', re.I)
+_ANSWER_DIV_OPEN = re.compile(r'<(div)[^>]*class="[^"]*eidtDiv[^"]*"[^>]*>', re.I)
+_OPT_OPEN = re.compile(r'<(div)[^>]*class="[^"]*clearfix[^"]*"[^>]*>', re.I)
 _OPT_NUM = re.compile(
-    r'<span[^>]*class="([^"]*num_option[^"]*)"[^>]*>\s*([A-G])\s*</span>',
+    r'<span[^>]*class="([^"]*num_option[^"]*)"[^>]*>\s*([A-Ja-j]|对|错|√|×|T|F)\s*</span>',
     re.S | re.I,
 )
 _OPT_TEXT_OPEN = re.compile(r'<(div|p|span)[^>]*class="[^"]*answer_p[^"]*"[^>]*>', re.I)
-_INLINE_OPT = re.compile(r'(?:^|\s)([A-G])[.、．]\s*([^\s].*?)(?=\s+[A-G][.、．]\s|$)')
+_CY_UL_OPEN = re.compile(r'<(ul)[^>]*class="[^"]*Cy_ul[^"]*"[^>]*>', re.I)
+_INLINE_OPT = re.compile(r'(?:^|\s)([A-J])[.、．]\s*([^\s].*?)(?=\s+[A-J][.、．]\s|$)', re.S)
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+_IMG_SRC = re.compile(r'\bsrc\s*=\s*["\']([^"\']+)["\']', re.I)
+_IMG_ALT = re.compile(r'\balt\s*=\s*["\']([^"\']*)["\']', re.I)
 _SCRIPT_BLOCK = re.compile(r"<script\b.*?</script>", re.S | re.I)
 _JS_NOISE = re.compile(r"\b(var\s+\w+\s*=|function\s*\(|document\.|window\.|<%)")
 
@@ -196,14 +205,27 @@ def is_chaoxing_host(hostname: str | None) -> bool:
     return host == "chaoxing.com" or host.endswith(".chaoxing.com")
 
 
+def is_passport_url(url: str) -> bool:
+    host = (urlparse(str(url)).hostname or "").rstrip(".").lower()
+    return host == "passport2.chaoxing.com" or (
+        host.startswith("passport2.") and is_chaoxing_host(host)
+    )
+
+
 def validate_chaoxing_url(url: str) -> str:
     """Normalize and validate that *url* targets *.chaoxing.com over http(s)."""
+    if any(ch in (url or "") for ch in ("\r", "\n", "\x00")):
+        raise ValueError("URL contains forbidden control characters")
     target = normalize_url(url)
     parsed = urlparse(target)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"unsupported URL scheme (must be http/https): {url!r}")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
         raise ValueError("URL credentials are not allowed")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid URL port: {exc}") from exc
     if not is_chaoxing_host(parsed.hostname):
         raise ValueError(
             f"refusing to send Chaoxing session to non-chaoxing host: {parsed.hostname!r}"
@@ -215,7 +237,7 @@ def load_account() -> tuple[str, str]:
     """Return (phone, password). Env vars win; else parse an account markdown file."""
     phone, pwd = os.environ.get("XT_PHONE"), os.environ.get("XT_PASSWORD")
     if phone and pwd:
-        return phone.strip(), pwd.strip()
+        return phone.strip(), pwd
     path = os.environ.get("XT_ACCOUNT_FILE") or os.path.join(
         os.path.dirname(HERE), "账号信息.md"
     )
@@ -238,7 +260,7 @@ def load_account() -> tuple[str, str]:
 
 
 _session: requests.Session | None = None
-_session_verified_at: float = 0.0
+_session_verified_at: float | None = None
 
 
 def new_session() -> requests.Session:
@@ -283,12 +305,46 @@ def robust(s: requests.Session, method: str, url: str, tries: int = 4, **kw) -> 
     raise last
 
 
+def _request_chaoxing(
+    s: requests.Session,
+    method: str,
+    url: str,
+    *,
+    max_redirects: int = 10,
+    **kw,
+) -> requests.Response:
+    """Issue a Chaoxing request while validating every redirect hop BEFORE following it."""
+    cur_method = method.lower()
+    cur_url = validate_chaoxing_url(url)
+    req_kw = dict(kw)
+    req_kw["allow_redirects"] = False
+
+    for _ in range(max_redirects + 1):
+        r = robust(s, cur_method, cur_url, **req_kw)
+        final_host = urlparse(str(getattr(r, "url", cur_url))).hostname
+        if final_host and not is_chaoxing_host(final_host):
+            raise RuntimeError(f"redirected outside *.chaoxing.com: {final_host!r}")
+        headers = getattr(r, "headers", None) or {}
+        location = headers.get("Location") or headers.get("location")
+        if r.status_code in (301, 302, 303, 307, 308) and location:
+            next_url = urljoin(str(getattr(r, "url", cur_url)), location)
+            cur_url = validate_chaoxing_url(next_url)
+            req_kw.pop("params", None)
+            if r.status_code in (301, 302, 303) and cur_method == "post":
+                cur_method = "get"
+                req_kw.pop("data", None)
+                req_kw.pop("json", None)
+            continue
+        return r
+    raise RuntimeError(f"too many redirects (> {max_redirects}) for {url}")
+
+
 def logged_in(s: requests.Session) -> bool:
     if len(s.cookies) == 0:
         return False
     try:
-        r = robust(s, "get", PROBE_URL)
-        return "passport2.chaoxing.com" not in str(r.url)
+        r = _request_chaoxing(s, "get", PROBE_URL)
+        return not is_passport_url(str(r.url))
     except Exception:
         return False
 
@@ -296,8 +352,8 @@ def logged_in(s: requests.Session) -> bool:
 def _do_login(s: requests.Session) -> tuple[str, int]:
     global _session_verified_at
     phone, pwd = load_account()
-    robust(s, "get", LOGIN_PAGE, timeout=20)
-    r = robust(
+    _request_chaoxing(s, "get", LOGIN_PAGE, timeout=20)
+    r = _request_chaoxing(
         s,
         "post",
         LOGIN_API,
@@ -335,6 +391,7 @@ def ensure_session() -> requests.Session:
     if (
         _session is not None
         and len(_session.cookies) > 0
+        and _session_verified_at is not None
         and (now - _session_verified_at) < SESSION_VERIFY_TTL
     ):
         return _session
@@ -351,15 +408,25 @@ def _request_authed(method: str, url: str, **kw) -> requests.Response:
     """Issue a Chaoxing request; if redirected to passport2, re-login once and retry."""
     global _session_verified_at
     s = ensure_session()
-    r = robust(s, method, url, **kw)
-    if "passport2.chaoxing.com" in str(r.url):
-        _session_verified_at = 0.0
+    r = _request_chaoxing(s, method, url, **kw)
+    if is_passport_url(str(r.url)):
+        _session_verified_at = None
         _do_login(s)
-        r = robust(s, method, url, **kw)
-    final_host = urlparse(str(r.url)).hostname
-    if final_host and not is_chaoxing_host(final_host):
-        raise RuntimeError(f"redirected outside *.chaoxing.com: {final_host!r}")
+        r = _request_chaoxing(s, method, url, **kw)
+        if is_passport_url(str(r.url)):
+            raise RuntimeError(
+                "still redirected to passport2 login after re-login; captcha or 2FA may be required"
+            )
     return r
+
+
+def _has_valid_enc(enc_map: dict, course_id: str) -> bool:
+    entry = enc_map.get(str(course_id))
+    return (
+        isinstance(entry, dict)
+        and bool(str(entry.get("stuenc") or "").strip())
+        and bool(str(entry.get("work_enc") or "").strip())
+    )
 
 
 def load_enc_map() -> dict:
@@ -447,7 +514,7 @@ def list_courses(s: requests.Session | None = None) -> list[dict]:
             },
         )
     else:
-        r = robust(
+        r = _request_chaoxing(
             s,
             "post",
             COURSE_LIST_API,
@@ -458,6 +525,8 @@ def list_courses(s: requests.Session | None = None) -> list[dict]:
                 "digest": "_all",
             },
         )
+    if is_passport_url(str(r.url)):
+        raise RuntimeError("course list redirected to passport2 login")
     if r.status_code != 200:
         raise RuntimeError(f"course list returned HTTP {r.status_code}")
     return parse_courses(r.text)
@@ -481,7 +550,7 @@ def find_course(courses: list[dict], query: str) -> dict | None:
 
 
 def parse_remaining_minutes(text: str) -> int | None:
-    """Convert '剩余2天3小时15分钟' → total minutes; '已过期'/'已结束' → -1; else None."""
+    """Convert '剩余2天3小时15分钟' (or '剩余5小时30分') → total minutes; '已过期'/'已结束' → -1; else None."""
     if not text:
         return None
     if "已过期" in text or "已结束" in text:
@@ -489,8 +558,8 @@ def parse_remaining_minutes(text: str) -> int | None:
     if "剩余" not in text:
         return None
     days = re.search(r"(\d+)\s*天", text)
-    hours = re.search(r"(\d+)\s*小时", text)
-    mins = re.search(r"(\d+)\s*分钟", text)
+    hours = re.search(r"(\d+)\s*小?时", text)
+    mins = re.search(r"(\d+)\s*分钟?", text)
     if not (days or hours or mins):
         return None
     return (
@@ -532,11 +601,11 @@ def sort_by_due(items: list[dict], now: _dt.datetime | None = None) -> list[dict
 
 
 def parse_work_list(html: str) -> list[dict]:
-    if not html or "work/task" not in html:
+    if not html or not re.search(_WORK_PATH_RE, html, re.I):
         return []
     starts = [m.start() for m in _LI_TASK.finditer(html)]
     if not starts:
-        starts = [m.start() for m in re.finditer(r'data\s*=\s*"[^"]*work/task', html)]
+        starts = [m.start() for m in re.finditer(rf'data\s*=\s*"[^"]*{_WORK_PATH_RE}', html, re.I)]
 
     items: list[dict] = []
     seen: set[str] = set()
@@ -602,7 +671,26 @@ def html_to_text(html: str, max_chars: int = 6000) -> str:
     return txt.strip()[:limit]
 
 
-def _strip_tags(fragment: str) -> str:
+def _replace_img(m: re.Match) -> str:
+    tag = m.group(0)
+    src_m = _IMG_SRC.search(tag)
+    alt_m = _IMG_ALT.search(tag)
+    src = html_lib.unescape(src_m.group(1)).strip() if src_m else ""
+    alt = _clean(alt_m.group(1)) if alt_m else ""
+    if src.startswith("//"):
+        src = "https:" + src
+    if alt and src:
+        return f" [img: {alt} ({src})] "
+    if src:
+        return f" [img: {src}] "
+    if alt:
+        return f" [img: {alt}] "
+    return " "
+
+
+def _strip_tags(fragment: str, *, keep_imgs: bool = False) -> str:
+    if keep_imgs and "<img" in fragment.lower():
+        fragment = _IMG_TAG.sub(_replace_img, fragment)
     text = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
     text = re.sub(r"</p>", "\n", text, flags=re.I)
     text = _TAG_ALL.sub(" ", text)
@@ -621,41 +709,101 @@ def _clean_answer(raw: str) -> str:
     return text
 
 
-def _extract_tag_inner(fragment: str, open_match: re.Match) -> str:
-    """Return inner HTML of *open_match*, respecting nested tags of the same name."""
+def _extract_tag_span(fragment: str, open_match: re.Match) -> tuple[int, int, str]:
+    """Return (outer_start, outer_end, inner_html) for *open_match*, respecting nested tags."""
     tag = open_match.group(1).lower()
-    start = open_match.end()
+    inner_start = open_match.end()
     depth = 1
     token_re = re.compile(rf"<(/?){tag}\b[^>]*>", re.I)
-    for m in token_re.finditer(fragment, start):
+    for m in token_re.finditer(fragment, inner_start):
         if m.group(1):
             depth -= 1
             if depth == 0:
-                return fragment[start : m.start()]
+                return open_match.start(), m.end(), fragment[inner_start : m.start()]
         elif not m.group(0).endswith("/>"):
             depth += 1
-    return fragment[start:]
+    return open_match.start(), len(fragment), fragment[inner_start:]
+
+
+def _find_question_blocks(body: str) -> list[str]:
+    spans = [(*_extract_tag_span(body, m)[:2], m) for m in _Q_OPEN.finditer(body)]
+    if not spans:
+        return []
+    blocks: list[str] = []
+    covered_end = -1
+    for i, (start, end, m) in enumerate(spans):
+        if start < covered_end:
+            continue
+        nested = [s for s in spans[i + 1 :] if s[0] < end]
+        if len(nested) >= 2:
+            continue
+        if len(nested) == 1:
+            prefix = body[start : nested[0][0]]
+            outer_has_own = bool(
+                _Q_DATA.search(m.group(0))
+                or _H3.search(prefix)
+                or _STEM_FALLBACK_OPEN.search(prefix)
+            )
+            if not outer_has_own:
+                continue
+        blocks.append(body[start:end])
+        covered_end = end
+    return blocks
 
 
 def _extract_options(block: str) -> list[dict]:
     options: list[dict] = []
-    starts = [m.start() for m in _OPT_OPEN.finditer(block)]
-    for idx, start in enumerate(starts):
-        end = starts[idx + 1] if idx + 1 < len(starts) else len(block)
-        row = block[start:end]
-        num_m = _OPT_NUM.search(row)
-        if not num_m:
+    covered_end = -1
+    for m in _OPT_OPEN.finditer(block):
+        if m.start() < covered_end:
             continue
-        cls, choice = num_m.group(1), num_m.group(2).upper()
+        start, end, _inner = _extract_tag_span(block, m)
+        row = block[start:end]
+        num_matches = list(_OPT_NUM.finditer(row))
+        if not num_matches:
+            continue
+        if len(num_matches) > 1:
+            # Outer wrapper (e.g. <div class="stem_answer clearfix">) containing multiple options.
+            continue
+        covered_end = end
+        num_m = num_matches[0]
+        cls, raw_choice = num_m.group(1), _clean(num_m.group(2))
+        choice = raw_choice.upper() if re.fullmatch(r"[A-Ja-j]|T|F", raw_choice) else raw_choice
         txt_m = _OPT_TEXT_OPEN.search(row)
-        text = _strip_tags(_extract_tag_inner(row, txt_m)) if txt_m else ""
+        text = _strip_tags(_extract_tag_span(row, txt_m)[2], keep_imgs=True) if txt_m else ""
         selected = bool(re.search(r"check_answ|check_answer|\bcur\b|\bactive\b", cls, re.I))
         options.append({"choice": choice, "text": text, "selected": selected})
     if options:
         return options
-    ad = _ANSWER_DIV.search(block)
-    if ad:
-        plain = _strip_tags(ad.group(1))
+
+    # Legacy template: <ul class="Cy_ul"><li>A. ...</li></ul>
+    ul_m = _CY_UL_OPEN.search(block)
+    if ul_m:
+        ul_inner = _extract_tag_span(block, ul_m)[2]
+        for li_m in re.finditer(r"<(li)\b([^>]*)>", ul_inner, re.I):
+            _s, _e, li_inner = _extract_tag_span(ul_inner, li_m)
+            li_attrs = li_m.group(2)
+            plain = _strip_tags(li_inner, keep_imgs=True)
+            if not plain:
+                continue
+            cm = re.match(r"^([A-Ja-j])[.、．\s]+(.*)$", plain, re.S)
+            if cm:
+                ch, txt = cm.group(1).upper(), cm.group(2).strip()
+            elif plain in ("对", "错", "正确", "错误", "√", "×"):
+                ch, txt = plain, plain
+            else:
+                ch, txt = "", plain
+            selected = bool(
+                re.search(r"check|cur|active", li_attrs, re.I)
+                or re.search(r"\bchecked\b", li_inner, re.I)
+            )
+            options.append({"choice": ch, "text": txt, "selected": selected})
+        if options:
+            return options
+
+    ad_m = _ANSWER_DIV_OPEN.search(block)
+    if ad_m:
+        plain = _strip_tags(_extract_tag_span(block, ad_m)[2], keep_imgs=True)
         found = _INLINE_OPT.findall(plain)
         if len(found) >= 2:
             return [{"choice": ch.upper(), "text": txt.strip(), "selected": False} for ch, txt in found]
@@ -670,8 +818,12 @@ def parse_work_detail(html: str, max_chars: int = 8000) -> dict:
     body = ""
     if starts:
         begin = min(starts)
-        end_m = _FORM_END.search(html, begin)
-        body = html[begin : end_m.end() if end_m else begin + 60000]
+        slice_tail = html[begin:]
+        last_q_end = 0
+        for qm in _Q_OPEN.finditer(slice_tail):
+            last_q_end = max(last_q_end, _extract_tag_span(slice_tail, qm)[1])
+        end_m = _FORM_END.search(slice_tail, last_q_end) if last_q_end else _FORM_END.search(slice_tail)
+        body = slice_tail[: end_m.end()] if end_m else slice_tail
 
     meta: dict[str, str] = {}
     for m in _META_ROW.finditer(body or html):
@@ -686,10 +838,8 @@ def parse_work_detail(html: str, max_chars: int = 8000) -> dict:
     groups = [g.group(1).strip() for g in _GROUP.finditer(_strip_tags(body or html))]
 
     questions: list[dict] = []
-    starts_q = [m.start() for m in _Q_OPEN.finditer(body)]
-    for idx, start in enumerate(starts_q):
-        end = starts_q[idx + 1] if idx + 1 < len(starts_q) else len(body)
-        block = body[start:end]
+    q_blocks = _find_question_blocks(body or html)
+    for idx, block in enumerate(q_blocks):
         open_tag = _Q_OPEN.search(block)
         head = open_tag.group(0) if open_tag else ""
         qid_m = _Q_DATA.search(head)
@@ -700,19 +850,24 @@ def parse_work_detail(html: str, max_chars: int = 8000) -> dict:
         no = re.sub(r"[.．、]\s*$", "", no).strip() or str(idx + 1)
 
         h3 = _H3.search(block)
-        stem_html = h3.group(1) if h3 else ""
+        if h3:
+            stem_html = h3.group(1)
+        else:
+            fb = _STEM_FALLBACK_OPEN.search(block)
+            stem_html = _extract_tag_span(block, fb)[2] if fb else ""
+
         type_m = _Q_TYPE.search(stem_html)
-        new_zy = _NEW_ZY_TITLE.search(block)
+        new_zy_m = _NEW_ZY_OPEN.search(block)
         qtype = (
             _strip_tags(type_m.group(1))
             if type_m
             else (_clean(tname_m.group(1)) if tname_m else "")
         )
-        if not qtype and new_zy:
-            qtype = re.sub(r"[【】\s]", "", _strip_tags(new_zy.group(1)))
+        if not qtype and new_zy_m:
+            qtype = re.sub(r"[【】\s]", "", _strip_tags(_extract_tag_span(block, new_zy_m)[2]))
 
-        stem = _strip_tags(stem_html)
-        stem = re.sub(r"^\d+\s*[.、]?\s*", "", stem)
+        stem = _strip_tags(stem_html, keep_imgs=True)
+        stem = re.sub(r"^\d{1,3}(?:\.(?!\d)\s*|[、．]\s*|\s+(?=[(（]))", "", stem)
         if qtype:
             stem = stem.replace(f"({qtype})", "").replace(f"（{qtype}）", "").strip()
 
@@ -727,9 +882,9 @@ def parse_work_detail(html: str, max_chars: int = 8000) -> dict:
             if chosen:
                 answer = "".join(chosen)
         if not answer and not options:
-            ad = _ANSWER_DIV.search(block)
-            if ad:
-                answer = _clean_answer(ad.group(1))
+            ad_m = _ANSWER_DIV_OPEN.search(block)
+            if ad_m:
+                answer = _clean_answer(_extract_tag_span(block, ad_m)[2])
 
         questions.append(
             {
@@ -759,13 +914,42 @@ def tool_login(_args: dict) -> list[dict]:
     return [{"type": "text", "text": f"login ok ({masked}), cookies saved ({count})"}]
 
 
+def _parse_max_chars(args: dict, default: int) -> int:
+    val = args.get("max_chars")
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError("max_chars must be a positive integer")
+    try:
+        n = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_chars must be a positive integer") from exc
+    if n <= 0:
+        raise ValueError("max_chars must be a positive integer")
+    return min(n, MAX_PAGE_CHARS)
+
+
+def _parse_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no", ""):
+            return False
+    raise ValueError(f"expected boolean value, got {val!r}")
+
+
 def tool_courses(_args: dict) -> list[dict]:
     courses = list_courses()
     enc = load_enc_map()
-    cached = sum(1 for c in courses if c["courseId"] in enc)
+    cached = sum(1 for c in courses if _has_valid_enc(enc, c["courseId"]))
     lines = [f"{len(courses)} courses ({cached} with cached enc):"]
     for c in courses:
-        mark = " [enc]" if c["courseId"] in enc else ""
+        mark = " [enc]" if _has_valid_enc(enc, c["courseId"]) else ""
         teacher = f", teacher={c['teacher']}" if c.get("teacher") else ""
         lines.append(
             f"  {c['name']}  (courseId={c['courseId']}, classId={c['clazzId']}{teacher}){mark}"
@@ -780,14 +964,15 @@ def _format_when(it: dict) -> str:
 
 def tool_homework(args: dict) -> list[dict]:
     query = str(args.get("course") or "").strip()
+    if not query:
+        raise ValueError("course is required (pass a course name substring or courseId)")
     status_filter = str(args.get("status") or "").strip()
     enc = load_enc_map()
     courses = list_courses()
     target = find_course(courses, query)
     if target is None:
         return [{"type": "text", "text": f"course '{query}' not found. Use xt_courses to list."}]
-    e = enc.get(target["courseId"])
-    if not e or not e.get("stuenc") or not e.get("work_enc"):
+    if not _has_valid_enc(enc, target["courseId"]):
         return [
             {
                 "type": "text",
@@ -798,6 +983,7 @@ def tool_homework(args: dict) -> list[dict]:
                 ),
             }
         ]
+    e = enc[target["courseId"]]
     r = _request_authed(
         "get",
         WORK_LIST_API,
@@ -836,10 +1022,10 @@ def tool_homework_all(args: dict) -> list[dict]:
     all_items: list[dict] = []
 
     for c in courses:
-        e = enc.get(c["courseId"])
-        if not e or not e.get("stuenc") or not e.get("work_enc"):
+        if not _has_valid_enc(enc, c["courseId"]):
             skipped.append(f"{c['name']}({c['courseId']})")
             continue
+        e = enc[c["courseId"]]
         scanned += 1
         try:
             r = _request_authed(
@@ -895,8 +1081,8 @@ def tool_homework_all(args: dict) -> list[dict]:
 
 def tool_homework_detail(args: dict) -> list[dict]:
     url = validate_chaoxing_url(str(args.get("url") or ""))
-    raw = bool(args.get("raw", False))
-    max_chars = int(args.get("max_chars") or 8000)
+    raw = _parse_bool(args.get("raw"), default=False)
+    max_chars = _parse_max_chars(args, default=8000)
     r = _request_authed("get", url)
     if r.status_code != 200:
         raise RuntimeError(f"homework detail returned HTTP {r.status_code}")
@@ -925,7 +1111,14 @@ def tool_homework_detail(args: dict) -> list[dict]:
     else:
         lines.append("(未识别到标准题目容器，回退为清洗正文)")
         lines.append(detail["text"])
-    return [{"type": "text", "text": "\n".join(lines).strip()}]
+    out = "\n".join(lines).strip()
+    if len(out) > max_chars:
+        suffix = "\n...(truncated)"
+        if max_chars > len(suffix):
+            out = out[: max_chars - len(suffix)] + suffix
+        else:
+            out = out[:max_chars]
+    return [{"type": "text", "text": out}]
 
 
 def tool_seed_enc(args: dict) -> list[dict]:
@@ -959,7 +1152,7 @@ def tool_seed_enc(args: dict) -> list[dict]:
 
 def tool_page_text(args: dict) -> list[dict]:
     url = validate_chaoxing_url(str(args.get("url") or ""))
-    max_chars = int(args.get("max_chars") or 6000)
+    max_chars = _parse_max_chars(args, default=6000)
     r = _request_authed("get", url)
     if r.status_code != 200:
         raise RuntimeError(f"page returned HTTP {r.status_code}")
@@ -1108,6 +1301,8 @@ def handle(req) -> dict | None:
             }
         return None
 
+    if method.startswith("notifications/") or not has_id:
+        return None
     if method == "initialize":
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
         requested = params.get("protocolVersion")
@@ -1121,8 +1316,6 @@ def handle(req) -> dict | None:
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             },
         }
-    if method.startswith("notifications/"):
-        return None
     if method == "tools/list":
         return {
             "jsonrpc": "2.0",
@@ -1148,13 +1341,17 @@ def handle(req) -> dict | None:
                 "error": {"code": -32602, "message": "Invalid params: expected {name, arguments?}"},
             }
         name = params["name"]
-        args = params.get("arguments") or {}
-        if not isinstance(args, dict):
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            args = {}
+        elif not isinstance(raw_args, dict):
             return {
                 "jsonrpc": "2.0",
                 "id": rid,
                 "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
             }
+        else:
+            args = raw_args
         fn = _DISPATCH.get(name)
         if fn is None:
             return {
