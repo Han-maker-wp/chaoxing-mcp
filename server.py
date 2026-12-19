@@ -66,9 +66,9 @@ WORK_LIST_API = "https://mooc1.chaoxing.com/mooc2/work/list"
 SESSION_VERIFY_TTL = 300.0  # seconds before re-probing i.chaoxing.com/base
 MAX_PAGE_CHARS = 50000
 
-_ACCOUNT_PHONE = re.compile(r"账号（手机号）\s*[|｜]\s*(\d{6,15})")
-_ACCOUNT_PHONE_ALT = re.compile(r"(?:手机号|账号|username)\s*[|｜:：]\s*(\d{6,15})", re.I)
-_ACCOUNT_PWD = re.compile(r"密码\s*[|｜:：]\s*([^\s|｜]+)")
+_ACCOUNT_PHONE = re.compile(r"账号（手机号）[ \t]*[|｜][ \t]*(\d{6,15})")
+_ACCOUNT_PHONE_ALT = re.compile(r"(?:手机号|账号|username)[ \t]*[|｜:：][ \t]*(\d{6,15})", re.I)
+_ACCOUNT_PWD = re.compile(r"密码[ \t]*[|｜:：][ \t]*([^\s|｜]+)")
 
 _LI_COURSE = re.compile(r'<li[^>]*\sclass="(?:[^"]*\s)?course(?:\s[^"]*)?"[^>]*>', re.I)
 _COURSE_ID = re.compile(r'courseId\s*=\s*["\']?(\d+)', re.I)
@@ -97,7 +97,7 @@ _BLOCK_HTML = re.compile(
     re.I,
 )
 _CELL_HTML = re.compile(r"</t[dh]>", re.I)
-_TAG_ALL = re.compile(r"<[^>]+>")
+_TAG_ALL = re.compile(r"<!--.*?-->|</?[a-zA-Z][^>]*>", re.S)
 
 _DETAIL_TITLE = re.compile(r'<h2[^>]*class="[^"]*mark_title[^"]*"[^>]*>(.*?)</h2>', re.S | re.I)
 _DETAIL_HEAD = re.compile(r'<div[^>]*class="[^"]*detailsHead[^"]*"[^>]*>', re.I)
@@ -133,11 +133,18 @@ _OPT_NUM = re.compile(
 _OPT_TEXT_OPEN = re.compile(r'<(div|p|span)[^>]*class="[^"]*answer_p[^"]*"[^>]*>', re.I)
 _CY_UL_OPEN = re.compile(r'<(ul)[^>]*class="[^"]*Cy_ul[^"]*"[^>]*>', re.I)
 _INLINE_OPT = re.compile(r'(?:^|\s)([A-J])[.、．]\s*([^\s].*?)(?=\s+[A-J][.、．]\s|$)', re.S)
-_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+_IMG_TAG = re.compile(r"""<img\b(?:"[^"]*"|'[^']*'|[^>"'])*>""", re.I)
 _IMG_SRC = re.compile(r'\bsrc\s*=\s*["\']([^"\']+)["\']', re.I)
 _IMG_ALT = re.compile(r'\balt\s*=\s*["\']([^"\']*)["\']', re.I)
 _SCRIPT_BLOCK = re.compile(r"<script\b.*?</script>", re.S | re.I)
 _JS_NOISE = re.compile(r"\b(var\s+\w+\s*=|function\s*\(|document\.|window\.|<%)")
+_HTML_TAG_RE = re.compile(
+    r"</?(?:p|br|div|span|strong|em|b|i|u|s|del|ins|sub|sup|font|a|img|ul|ol|li|"
+    r"dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|h[1-6]|pre|code|blockquote|hr|"
+    r"section|article|header|footer|figure|figcaption|script|style|noscript|"
+    r"iframe|label|input|textarea|math|mrow|mi|mo|mn|msup|msub|mfrac|mspace)\b[^>]*>",
+    re.I,
+)
 
 
 def _cookie_path() -> str:
@@ -174,7 +181,7 @@ def _atomic_write_json(path: str, data, *, mode: int | None = None) -> None:
         raise
 
 
-_HTML_ENTITY_SEMI = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
+_HTML_ENTITY_SEMI = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
 
 
 def _clean(text: str) -> str:
@@ -243,9 +250,10 @@ def validate_chaoxing_url(url: str) -> str:
 
 def load_account() -> tuple[str, str]:
     """Return (phone, password). Env vars win; else parse an account markdown file."""
-    phone, pwd = os.environ.get("XT_PHONE"), os.environ.get("XT_PASSWORD")
+    phone = (os.environ.get("XT_PHONE") or "").strip()
+    pwd = os.environ.get("XT_PASSWORD") or ""
     if phone and pwd:
-        return phone.strip(), pwd
+        return phone, pwd
     path = os.environ.get("XT_ACCOUNT_FILE") or os.path.join(
         os.path.dirname(HERE), "账号信息.md"
     )
@@ -451,7 +459,7 @@ def load_enc_map() -> dict:
 
 def parse_enc_url(url: str) -> tuple[str, str, str]:
     """Extract (course_id, stuenc, work_enc) from a mooc2/work/list URL."""
-    cleaned = re.sub(r"&amp;", "&", (url or "").strip(), flags=re.I)
+    cleaned = re.sub(r"&(?:amp|#0*38|#x0*26);", "&", (url or "").strip(), flags=re.I)
     qs = parse_qs(urlparse(cleaned).query)
     cid = (qs.get("courseId") or qs.get("courseid") or [""])[0].strip()
     stuenc = (qs.get("stuenc") or [""])[0].strip()
@@ -716,8 +724,14 @@ def _strip_tags(fragment: str, *, keep_imgs: bool = False) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def _clean_answer(raw: str) -> str:
-    text = _strip_tags(_SCRIPT_BLOCK.sub(" ", raw))
+def _clean_answer(raw: str, *, is_textarea: bool = False) -> str:
+    content = _unescape_html_attr(raw) if is_textarea else raw
+    if is_textarea and not _HTML_TAG_RE.search(content):
+        text = re.sub(r"[ \t\u00a0]+", " ", content)
+        text = re.sub(r" *\n *", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    else:
+        text = _strip_tags(_SCRIPT_BLOCK.sub(" ", content), keep_imgs=True)
     if not text:
         return ""
     if _JS_NOISE.search(text) and len(text) < 400:
@@ -810,7 +824,7 @@ def _extract_options(block: str) -> list[dict]:
             else:
                 ch, txt = "", plain
             selected = bool(
-                re.search(r"check|cur|active", li_attrs, re.I)
+                re.search(r"\b(?:check\w*|cur|active)\b", li_attrs, re.I)
                 or re.search(r"\bchecked\b", li_inner, re.I)
             )
             options.append({"choice": ch, "text": txt, "selected": selected})
@@ -892,7 +906,7 @@ def parse_work_detail(html: str, max_chars: int = 8000) -> dict:
         ta_answers = [
             cleaned
             for ta in _TEXTAREA.finditer(block)
-            if (cleaned := _clean_answer(ta.group(1)))
+            if (cleaned := _clean_answer(ta.group(1), is_textarea=True))
         ]
         answer = " | ".join(ta_answers)
         if not answer and options:
@@ -1133,7 +1147,8 @@ def tool_homework_detail(args: dict) -> list[dict]:
             lines.append(head + q["stem"])
             for opt in q["options"]:
                 mark = " [已选]" if opt["selected"] else ""
-                lines.append(f"   {opt['choice']}. {opt['text']}{mark}")
+                label = f"{opt['choice']}. {opt['text']}" if opt["choice"] else opt["text"]
+                lines.append(f"   {label}{mark}")
             ans_str = f"已作答: {q['answer']}" if q["answer"] else "未作答"
             lines.append(f"   → {ans_str}")
     else:

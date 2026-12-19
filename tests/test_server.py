@@ -772,3 +772,71 @@ def test_handle_unknown_method_with_and_without_id():
         "error": {"code": -32601, "message": "method not found: nonexistent/method"},
     }
     assert server.handle({"jsonrpc": "2.0", "method": "nonexistent/method"}) is None
+
+
+# ------------------------------------------------------------------ round-4 review regressions
+def test_entities_uppercase_hex_and_numeric_amp_in_urls():
+    html = (
+        '<li aria-label="作业X;未交" '
+        'data="https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&#X26;workId=88&#X26;times=2"></li>'
+    )
+    items = server.parse_work_list(html)
+    assert len(items) == 1
+    assert items[0]["workId"] == "88"
+    assert items[0]["detail_url"] == "https://mooc1.chaoxing.com/mooc2/work/dowork?courseId=1&workId=88&times=2"
+
+    assert server.parse_enc_url(
+        "https://mooc1.chaoxing.com/mooc2/work/list?courseId=100&#38;times=2&#x26;stuenc=s1&#X26;enc=w1"
+    ) == ("100", "s1", "w1")
+
+
+def test_load_account_blocks_multiline_capture_and_whitespace_env(tmp_path, monkeypatch):
+    # Blank password line must not capture the next line's text as password
+    multiline = tmp_path / "multiline.md"
+    multiline.write_text("账号: 13900005678\n密码:\n备注：不要泄露\n", encoding="utf-8")
+    monkeypatch.setenv("XT_ACCOUNT_FILE", str(multiline))
+    with pytest.raises(RuntimeError, match="no account"):
+        server.load_account()
+
+    # Whitespace-only XT_PHONE must not be accepted as a valid login username
+    monkeypatch.setenv("XT_PHONE", "   ")
+    monkeypatch.setenv("XT_PASSWORD", "secret")
+    with pytest.raises(RuntimeError, match="no account"):
+        server.load_account()
+
+
+def test_parse_work_detail_textarea_rcdata_math_img_and_cy_ul_word_boundary():
+    html = """
+    <div class="mark_table"><form>
+      <div class="questionLi" data="801">
+        <h3 class="mark_name">1. <span class="colorShallow">(简答题)</span><p>空UEditor</p></h3>
+        <textarea id="t1">&lt;p&gt;&lt;br/&gt;&lt;/p&gt;</textarea>
+      </div>
+      <div class="questionLi" data="802">
+        <h3 class="mark_name">2. <span class="colorShallow">(简答题)</span><p>富文本与公式图</p></h3>
+        <textarea id="t2">&lt;p&gt;第一行&lt;/p&gt;&lt;p&gt;第二行 &lt;img alt="a &amp;gt; b" src="https://p.ananas.chaoxing.com/eq.png?a=1&amp;times=2"&gt;&lt;/p&gt;</textarea>
+      </div>
+      <div class="questionLi" data="803">
+        <h3 class="mark_name">3. <span class="colorShallow">(填空题)</span><p>不等式与泛型</p></h3>
+        <textarea id="t3">a &lt; b and c &gt; d</textarea>
+        <textarea id="t4">vector&lt;int&gt;</textarea>
+      </div>
+      <div class="questionLi" data="804">
+        <h3 class="mark_name">4. <span class="colorShallow">(单选题)</span><p>词边界防误判</p></h3>
+        <ul class="Cy_ul">
+          <li class="inactive cursor">A. 未选</li>
+          <li class="cur">B. 已选</li>
+        </ul>
+      </div>
+    </form></div>
+    """
+    qs = server.parse_work_detail(html)["questions"]
+    assert len(qs) == 4
+    assert qs[0]["answer"] == ""
+    assert "第一行" in qs[1]["answer"] and "第二行" in qs[1]["answer"]
+    assert "<p>" not in qs[1]["answer"]
+    assert "https://p.ananas.chaoxing.com/eq.png?a=1&times=2" in qs[1]["answer"]
+    assert qs[2]["answer"] == "a < b and c > d | vector<int>"
+    assert qs[3]["options"][0]["selected"] is False
+    assert qs[3]["options"][1]["selected"] is True
+    assert qs[3]["answer"] == "B"
