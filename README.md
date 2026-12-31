@@ -1,5 +1,7 @@
 # chaoxing-mcp — 让 AI 连接你的学习通
 
+> 🌐 **不想本地配置 MCP？也可直接用在线 Web 控制台（AutoXuexitong）**：[`https://shiyehub.studio/xuexitong/`](https://shiyehub.studio/xuexitong/)（短域：[`https://xuexitong.shiyehub.studio`](https://xuexitong.shiyehub.studio)）
+
 **再也不用自己一遍遍刷学习通查作业了。**
 
 把这个 MCP 装进你的 AI 助手（Claude Desktop / ZCode / Codex 等都行），然后你只需要说人话：
@@ -38,7 +40,7 @@
 3. **掉线焦虑没了**。登录态持久化在本地文件里，AI 助手重启、电脑重启，回来还是登录状态，掉了也会自动重登。
 4. **就一个文件**。没有 SDK 依赖、没有构建步骤，`server.py` 拖进任何 MCP 客户端配置就能跑。想改？单文件读一遍就会了。
 5. **账号只在你电脑上**。没有任何中间服务器，账号密码从你本机读、请求从你本机发；`cookies.json` 以 `0600` 权限原子落盘，`xt_page_text` / `xt_homework_detail` 严格限制仅访问 `*.chaoxing.com`（拒绝外部域名 SSRF）。
-6. **不是孤军奋战**。配套的 [xuexitong-cli-skill](https://github.com/Han-maker-wp/xuexitong-cli-skill) 提供命令行直查与浏览器端能力（CLI 查作业/题目、浏览器 AI 作答与课件下载），两者组合就是学习通全自动流水线。
+6. **不是孤军奋战**。配套的 [xuexitong-cli-skill](https://github.com/Han-maker-wp/xuexitong-cli-skill) 提供命令行直查与浏览器端能力（CLI 查作业/题目、浏览器 AI 作答与课件下载），同时提供免部署的在线控制台 [AutoXuexitong](https://shiyehub.studio/xuexitong/)，按需搭配使用。
 
 ## 🤖 最省事的安装：让 AI 自己给自己装
 
@@ -126,6 +128,16 @@ AI 助手 ──调用 xt_homework──▶ chaoxing-mcp（本地进程）
 ```
 
 登录加密细节（逆向自学习通自己的 login.js）：手机号和密码都用 **AES-CBC** 加密（key = iv = `u2oh6Vu^HWe4_AES`，PKCS7，Base64）后 POST 到 `/fanyalogin`。全程本地完成。
+
+## 🌐 在线 Web 控制台：AutoXuexitong
+
+> **在线直达（HTTPS）**：[`https://shiyehub.studio/xuexitong/`](https://shiyehub.studio/xuexitong/)（短域：[`https://xuexitong.shiyehub.studio`](https://xuexitong.shiyehub.studio)）
+
+如果你不想在电脑上配置 Python / MCP 客户端，或希望直接用手机浏览器随时查看，也可以直接使用配套的 **AutoXuexitong** 在线控制台：
+
+- 🛡️ **零账密落盘**：支持学习通 APP 官方扫码直连（纯内存临时会话，一键可销毁），与 [`Unipus Studio`（U校园控制台）](https://shiyehub.studio/unipus/) 账号一账互通；
+- 📋 **作业优先级雷达**：一键并发扫全课，按「快截止 → 被打回重做 → 其余未交紧急度」自动置顶排序；
+- 🎬 **网课刷课 & ⏰ 10 秒定时签到**：支持轻量网课任务点处理（没把握仅暂存草稿）与定时时段 10 秒签到巡检 + 邮件/Webhook 提醒。
 
 ## 老实说的部分
 
